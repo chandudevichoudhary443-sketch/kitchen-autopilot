@@ -2,7 +2,7 @@ name: Daily Kitchen Autopilot (Long + Short)
 
 on:
   schedule:
-    - cron: '30 13 * * *'
+    - cron: '30 14 * * *'
   workflow_dispatch:
     inputs:
       dry_run:
@@ -17,7 +17,6 @@ on:
 jobs:
   run-autopilot:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
 
     steps:
       - name: Checkout repo
@@ -30,12 +29,13 @@ jobs:
 
       - name: Install FFmpeg and fonts
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq ffmpeg fonts-dejavu-core fontconfig
-          fc-cache -f
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-dejavu-core
 
       - name: Install Python dependencies
-        run: pip install --no-cache-dir -r requirements.txt
+        run: |
+          python -m pip install --upgrade pip
+          pip install google-genai edge-tts gspread google-auth google-api-python-client requests
 
       - name: Run Dual Video Autopilot
         env:
@@ -59,8 +59,9 @@ jobs:
         with:
           name: autopilot-videos-${{ github.run_number }}
           path: |
-            output/final_long.mp4
-            output/final_short.mp4
+            output/long_video.mp4
+            output/short_video.mp4
+            output/metadata.json
           if-no-files-found: ignore
           retention-days: 7
           
