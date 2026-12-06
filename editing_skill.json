@@ -1,8 +1,8 @@
 {
   "skill_name": "viral-creator-kitchen-autopilot",
-  "version": "3.0",
+  "version": "4.0",
   "locked": true,
-  "editing_philosophy": "High-retention human-creator gadget review style inspired by viral tech/gadget reels: visual-synced script that matches what is actually on screen, zero dead air, borderless bold ALL-CAPS stroke captions with Electric Cyan active-word pop, beat-synced cyan light-leak flash transitions, smooth micro-punch zooms on key words, and studio spotlight Yellow impact moments dynamically adapted to each product — never copying unrelated assets, never robotic, never cluttered.",
+  "editing_philosophy": "Clean Editorial Studio style (Apple/MKBHD-inspired): silky one-way 1.00x->1.04x drift (zero jerky zoom-in/out), frosted-glass floating feature pills with animated SVG checkmarks instead of abrupt full-screen cutaways, sleek editorial intro card in safe zone avoiding raw clip top/bottom text, crisp spaced ALL-CAPS stroke captions with Electric Cyan active word, and a clean non-overlapping CTA pill.",
   "brand": {
     "channel_name": "Smart Kitchen Finds",
     "niche": "US Amazon Kitchen Gadgets & Home Upgrades",
@@ -23,43 +23,43 @@
     "borderless_stroke_captions": true,
     "short_words_per_chunk": 3,
     "long_words_per_chunk": 5,
-    "short_caption_font_size": 62,
-    "long_caption_font_size": 36,
-    "short_caption_bottom_px": 390,
-    "long_caption_bottom_px": 38,
+    "short_caption_font_size": 54,
+    "long_caption_font_size": 34,
+    "short_caption_bottom_px": 295,
+    "long_caption_bottom_px": 36,
     "active_word_color": "#00E5FF",
     "number_highlight_color": "#4ADE80",
     "spotlight_word_color": "#FFD600",
-    "spotlight_bg_primary": "#0A3D91",
-    "spotlight_bg_secondary": "#051B42",
+    "spotlight_bg_primary": "#0A1224",
+    "spotlight_bg_secondary": "#050A14",
     "light_leak_color": "#00E5FF",
     "hook_accent_color": "#4ADE80",
-    "micro_punch_zoom_max": 1.09,
-    "base_zoom_end": 1.05,
+    "micro_punch_zoom_max": 1.0,
+    "base_zoom_end": 1.04,
     "sequential_clips_only": true,
     "no_fake_particles": true
   },
   "audio_style": {
-    "short_tts_rate": "+10%",
+    "short_tts_rate": "+9%",
     "long_tts_rate": "+5%",
     "trim_dead_air": true,
     "bgm_volume": 0.14,
-    "sfx_volume": 0.35,
+    "sfx_volume": 0.30,
     "no_synthesized_bgm_or_static": true
   },
   "qa_agent": {
     "enabled": true,
-    "min_pass_score": 78,
+    "min_pass_score": 80,
     "max_auto_fix_retries": 1,
     "strict_fail_checks": [
-      "Robotic or generic script that ignores what is visually shown in the video",
-      "Captions or spotlight text clipped/cut off at left or right screen edges",
-      "Captions overlapping with CTA banner, hook accent, or spotlight keywords",
-      "Lowercase captions instead of ALL CAPS, or ugly heavy box hiding product",
+      "Words sticking together without spaces in captions",
+      "Overlays colliding with raw product clip top/bottom text",
+      "Captions overlapping with CTA banner or glassmorphic feature pills",
+      "Jerky zoom-in/out or abrupt full-screen cutaways",
+      "Lowercase captions instead of ALL CAPS",
       "Mention of 'link in bio' in audio or on screen",
       "Invented/fake price shown when no price was supplied in sheet",
-      "Annoying static noise, robotic glitches, silent audio, or frozen/black frames",
-      "Illogical random jump cuts or jerky unnatural zooming"
+      "Static noise, silent audio, or frozen/black frames"
     ]
   }
 }
