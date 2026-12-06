@@ -1,20 +1,21 @@
 {
   "skill_name": "viral-creator-kitchen-autopilot",
-  "version": "4.0",
+  "version": "4.1",
   "locked": true,
-  "editing_philosophy": "Clean Editorial Studio style (Apple/MKBHD-inspired): silky one-way 1.00x->1.04x drift (zero jerky zoom-in/out), frosted-glass floating feature pills with animated SVG checkmarks instead of abrupt full-screen cutaways, sleek editorial intro card in safe zone avoiding raw clip top/bottom text, crisp spaced ALL-CAPS stroke captions with Electric Cyan active word, and a clean non-overlapping CTA pill.",
+  "editing_philosophy": "Clean Editorial Studio style (Apple/MKBHD-inspired): keep 100% FULL source video in both Short and Long formats (no abrupt trimming), silky one-way 1.00x->1.04x drift, frosted-glass floating feature pills with animated SVG checkmarks, sleek editorial intro card in safe zone, crisp spaced ALL-CAPS stroke captions with Electric Cyan active word, Drive 'music 1' BGM ducked cleanly under voiceover, and dual US + India Amazon affiliate metadata.",
   "brand": {
     "channel_name": "Smart Kitchen Finds",
-    "niche": "US Amazon Kitchen Gadgets & Home Upgrades",
-    "tone": "Fast, real, energetic US creator talking to a friend — zero robotic or corporate phrasing"
+    "niche": "Amazon Kitchen Gadgets & Home Upgrades (US + India)",
+    "tone": "Fast, real, energetic creator talking to a friend — zero robotic or corporate phrasing"
   },
   "strict_content_rules": {
+    "full_source_video_in_both_formats": true,
     "no_ai_characters_or_avatars": true,
     "forbid_link_in_bio": true,
     "never_invent_price": true,
     "default_hook_accent": "SMART FIND",
     "short_cta_spoken": "Check the link in the description, or tap the attached video to copy the clickable Amazon link.",
-    "long_cta_spoken": "Grab yours using the clickable link in the description below, and subscribe for more smart kitchen upgrades.",
+    "long_cta_spoken": "Grab yours using the clickable US or India Amazon link in the description below, and subscribe for more smart kitchen upgrades.",
     "short_cta_banner": "LINK IN DESCRIPTION  •  ATTACHED VIDEO",
     "long_cta_banner": "CLICKABLE LINK IN DESCRIPTION BELOW"
   },
@@ -34,17 +35,18 @@
     "spotlight_bg_secondary": "#050A14",
     "light_leak_color": "#00E5FF",
     "hook_accent_color": "#4ADE80",
-    "micro_punch_zoom_max": 1.0,
+    "micro_punch_zoom_max": 1,
     "base_zoom_end": 1.04,
     "sequential_clips_only": true,
     "no_fake_particles": true
   },
   "audio_style": {
+    "bgm_drive_filename": "music 1",
     "short_tts_rate": "+9%",
     "long_tts_rate": "+5%",
     "trim_dead_air": true,
     "bgm_volume": 0.14,
-    "sfx_volume": 0.30,
+    "sfx_volume": 0.3,
     "no_synthesized_bgm_or_static": true
   },
   "qa_agent": {
