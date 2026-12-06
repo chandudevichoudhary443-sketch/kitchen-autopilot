@@ -1,0 +1,65 @@
+{
+  "skill_name": "viral-creator-kitchen-autopilot",
+  "version": "3.0",
+  "locked": true,
+  "editing_philosophy": "High-retention human-creator gadget review style inspired by viral tech/gadget reels: visual-synced script that matches what is actually on screen, zero dead air, borderless bold ALL-CAPS stroke captions with Electric Cyan active-word pop, beat-synced cyan light-leak flash transitions, smooth micro-punch zooms on key words, and studio spotlight Yellow impact moments dynamically adapted to each product — never copying unrelated assets, never robotic, never cluttered.",
+  "brand": {
+    "channel_name": "Smart Kitchen Finds",
+    "niche": "US Amazon Kitchen Gadgets & Home Upgrades",
+    "tone": "Fast, real, energetic US creator talking to a friend — zero robotic or corporate phrasing"
+  },
+  "strict_content_rules": {
+    "no_ai_characters_or_avatars": true,
+    "forbid_link_in_bio": true,
+    "never_invent_price": true,
+    "default_hook_accent": "SMART FIND",
+    "short_cta_spoken": "Check the link in the description, or tap the attached video to copy the clickable Amazon link.",
+    "long_cta_spoken": "Grab yours using the clickable link in the description below, and subscribe for more smart kitchen upgrades.",
+    "short_cta_banner": "LINK IN DESCRIPTION  •  ATTACHED VIDEO",
+    "long_cta_banner": "CLICKABLE LINK IN DESCRIPTION BELOW"
+  },
+  "visual_style": {
+    "captions_all_caps": true,
+    "borderless_stroke_captions": true,
+    "short_words_per_chunk": 3,
+    "long_words_per_chunk": 5,
+    "short_caption_font_size": 62,
+    "long_caption_font_size": 36,
+    "short_caption_bottom_px": 390,
+    "long_caption_bottom_px": 38,
+    "active_word_color": "#00E5FF",
+    "number_highlight_color": "#4ADE80",
+    "spotlight_word_color": "#FFD600",
+    "spotlight_bg_primary": "#0A3D91",
+    "spotlight_bg_secondary": "#051B42",
+    "light_leak_color": "#00E5FF",
+    "hook_accent_color": "#4ADE80",
+    "micro_punch_zoom_max": 1.09,
+    "base_zoom_end": 1.05,
+    "sequential_clips_only": true,
+    "no_fake_particles": true
+  },
+  "audio_style": {
+    "short_tts_rate": "+10%",
+    "long_tts_rate": "+5%",
+    "trim_dead_air": true,
+    "bgm_volume": 0.14,
+    "sfx_volume": 0.35,
+    "no_synthesized_bgm_or_static": true
+  },
+  "qa_agent": {
+    "enabled": true,
+    "min_pass_score": 78,
+    "max_auto_fix_retries": 1,
+    "strict_fail_checks": [
+      "Robotic or generic script that ignores what is visually shown in the video",
+      "Captions or spotlight text clipped/cut off at left or right screen edges",
+      "Captions overlapping with CTA banner, hook accent, or spotlight keywords",
+      "Lowercase captions instead of ALL CAPS, or ugly heavy box hiding product",
+      "Mention of 'link in bio' in audio or on screen",
+      "Invented/fake price shown when no price was supplied in sheet",
+      "Annoying static noise, robotic glitches, silent audio, or frozen/black frames",
+      "Illogical random jump cuts or jerky unnatural zooming"
+    ]
+  }
+}
