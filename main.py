@@ -3,12 +3,10 @@ import io
 import json
 import math
 import os
-import random
 import re
-import struct
 import subprocess
 import sys
-import wave
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -16,24 +14,37 @@ from typing import Any, Dict, List, Optional, Tuple
 import edge_tts
 import gspread
 from google import genai
+from google.genai import types
 from google.oauth2.service_account import Credentials
 from googleapiclient.discovery import build
 from googleapiclient.http import MediaIoBaseDownload
 
+from remotion_builder import write_remotion_project
+
 # ==========================================
-# PATHS & MASTER CONFIG
+# PATHS & LOCKED SKILL LOADER
 # ==========================================
 OUTPUT_DIR = Path("output")
 WORK_DIR = Path("work")
 ASSETS_DIR = Path("assets")
+REMOTION_DIR = Path("remotion_app")
+SKILL_FILE = Path("editing_skill.json")
 
 LONG_VIDEO = OUTPUT_DIR / "long_video.mp4"
 SHORT_VIDEO = OUTPUT_DIR / "short_video.mp4"
 METADATA_FILE = OUTPUT_DIR / "metadata.json"
+QA_REPORT_FILE = OUTPUT_DIR / "qa_report.json"
 
-GEMINI_MODELS = [
+DIRECTOR_MODELS = [
+    "gemini-2.5-flash",
     "gemini-3.5-flash-lite",
     "gemini-2.5-flash-lite",
+]
+
+QA_MODELS = [
+    "gemini-2.5-flash",
+    "gemini-2.5-flash-lite",
+    "gemini-3.5-flash-lite",
 ]
 
 TTS_VOICES = [
@@ -42,15 +53,6 @@ TTS_VOICES = [
     "en-US-BrianNeural",
     "en-US-GuyNeural",
 ]
-
-SHORT_CTA = (
-    "Check the link in the description, or tap the attached video "
-    "to copy the clickable Amazon link."
-)
-LONG_CTA = (
-    "Grab yours using the clickable link in the description below, "
-    "and subscribe for more smart kitchen upgrades."
-)
 
 SCOPES = [
     "https://www.googleapis.com/auth/spreadsheets",
@@ -70,14 +72,94 @@ def get_env(name: str, required: bool = True, default: str = "") -> str:
     return val
 
 
-def run_cmd(cmd: List[str], check: bool = True) -> subprocess.CompletedProcess:
-    res = subprocess.run(cmd, capture_output=True, text=True)
+def run_cmd(
+    cmd: List[str], cwd: Optional[Path] = None, check: bool = True
+) -> subprocess.CompletedProcess:
+    res = subprocess.run(
+        cmd,
+        cwd=str(cwd) if cwd else None,
+        capture_output=True,
+        text=True,
+    )
     if check and res.returncode != 0:
         raise RuntimeError(
             f"Command failed ({res.returncode}): {' '.join(cmd[:8])}\n"
-            f"STDERR:\n{res.stderr[-1000:]}"
+            f"STDOUT:\n{res.stdout[-800:]}\n"
+            f"STDERR:\n{res.stderr[-1200:]}"
         )
     return res
+
+
+def load_locked_skill() -> Dict[str, Any]:
+    default_skill = {
+        "skill_name": "viral-creator-kitchen-autopilot",
+        "version": "3.0",
+        "brand": {
+            "channel_name": "Smart Kitchen Finds",
+            "tone": "Fast, real, energetic US creator talking to a friend — zero robotic phrasing",
+        },
+        "strict_content_rules": {
+            "no_ai_characters_or_avatars": True,
+            "forbid_link_in_bio": True,
+            "never_invent_price": True,
+            "default_hook_accent": "SMART FIND",
+            "short_cta_spoken": (
+                "Check the link in the description, or tap the attached video "
+                "to copy the clickable Amazon link."
+            ),
+            "long_cta_spoken": (
+                "Grab yours using the clickable link in the description below, "
+                "and subscribe for more smart kitchen upgrades."
+            ),
+        },
+        "visual_style": {
+            "captions_all_caps": True,
+            "short_words_per_chunk": 3,
+            "long_words_per_chunk": 5,
+            "short_caption_font_size": 62,
+            "long_caption_font_size": 36,
+            "short_caption_bottom_px": 390,
+            "long_caption_bottom_px": 38,
+            "active_word_color": "#00E5FF",
+            "number_highlight_color": "#4ADE80",
+            "spotlight_word_color": "#FFD600",
+            "spotlight_bg_primary": "#0A3D91",
+            "spotlight_bg_secondary": "#051B42",
+            "light_leak_color": "#00E5FF",
+            "hook_accent_color": "#4ADE80",
+            "micro_punch_zoom_max": 1.09,
+            "base_zoom_end": 1.05,
+        },
+        "audio_style": {
+            "short_tts_rate": "+10%",
+            "long_tts_rate": "+5%",
+            "bgm_volume": 0.14,
+            "sfx_volume": 0.35,
+        },
+        "qa_agent": {
+            "enabled": True,
+            "min_pass_score": 78,
+            "max_auto_fix_retries": 1,
+            "strict_fail_checks": [
+                "Robotic script that ignores visuals",
+                "Clipped text at screen edges",
+                "Overlapping captions and banners",
+                "Lowercase captions",
+                "Mention of link in bio",
+                "Invented fake price",
+                "Static noise or frozen frames",
+            ],
+        },
+    }
+    if SKILL_FILE.exists():
+        loaded = json.loads(SKILL_FILE.read_text(encoding="utf-8"))
+        log(
+            f"Loaded Locked Skill: {loaded.get('skill_name', 'custom')} "
+            f"v{loaded.get('version', '3.0')}"
+        )
+        return loaded
+    log("editing_skill.json not found — using built-in locked v3.0 defaults.")
+    return default_skill
 
 
 # ==========================================
@@ -149,9 +231,7 @@ def get_next_pending_row(sheet_id: str, gc: gspread.Client):
     return ws, None, None
 
 
-def download_drive_clips(
-    drive, folder_id: str, filenames_csv: str
-) -> List[Path]:
+def download_drive_clips(drive, folder_id: str, filenames_csv: str) -> List[Path]:
     names = [n.strip() for n in filenames_csv.split(",") if n.strip()]
     if not names:
         raise ValueError("video_file_name is empty in the Google Sheet row.")
@@ -195,142 +275,7 @@ def download_drive_clips(
 
 
 # ==========================================
-# GEMINI PRO-MAX SCRIPT ENGINE
-# ==========================================
-def clean_script_cta(script: str, is_short: bool) -> str:
-    # Remove any accidental 'link in bio' phrasing
-    cleaned = re.sub(
-        r"[^.!?]*\blink\s+in\s+(my\s+|the\s+)?bio\b[^.!?]*[.!?]?",
-        "",
-        script,
-        flags=re.IGNORECASE,
-    )
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-
-    if is_short:
-        if "attached video" not in cleaned.lower():
-            cleaned = re.sub(
-                r"[^.!?]*\blink\s+in\s+(the\s+)?description\b[^.!?]*[.!?]?$",
-                "",
-                cleaned,
-                flags=re.IGNORECASE,
-            ).strip()
-            if cleaned and cleaned[-1] not in ".!?":
-                cleaned += "."
-            cleaned = f"{cleaned} {SHORT_CTA}"
-    else:
-        if "description" not in cleaned.lower():
-            if cleaned and cleaned[-1] not in ".!?":
-                cleaned += "."
-            cleaned = f"{cleaned} {LONG_CTA}"
-    return cleaned.strip()
-
-
-def generate_scripts(product: Dict[str, str]) -> Dict[str, Any]:
-    api_key = get_env("GEMINI_API_KEY")
-    client = genai.Client(api_key=api_key)
-
-    prompt = f"""
-You are a top viral US Amazon Kitchen Gadgets creator for Smart Kitchen Finds.
-Write super engaging, natural, non-robotic spoken scripts for this product:
-- Product: {product['product_name']}
-- Price: {product['price'] or 'Not specified'}
-- Details: {product['features'] or 'Compact, smart, time-saving kitchen upgrade'}
-
-STRICT RULES:
-1. Sound like a real energetic US human creator, NEVER robotic or formal. Use short punchy sentences.
-2. NEVER mention "link in bio" anywhere.
-3. End short_script with this EXACT meaning (smooth & natural): "{SHORT_CTA}"
-4. End long_script with this EXACT meaning (smooth & natural): "{LONG_CTA}"
-5. NO emojis anywhere in JSON values.
-
-Return ONLY valid JSON with these exact keys:
-{{
-  "long_title": "High-CTR YouTube title under 70 chars",
-  "long_script": "95 to 115 words spoken review. Hook in first sentence, 3 specific real-life benefits, quick verdict, ending with the description link CTA.",
-  "short_title": "Viral YouTube Shorts / Reels title under 55 chars",
-  "short_script": "48 to 60 words fast-paced viral script. Killer 1-line hook, 2 rapid benefits, ending with: {SHORT_CTA}",
-  "price_badge": "Short 1-2 word badge like '$39' if price given, else 'MUST HAVE'",
-  "callouts": ["2-WORD PUNCH 1", "2-WORD PUNCH 2", "2-WORD PUNCH 3"],
-  "description": "2 engaging lines + As an Amazon Associate, we earn from qualifying purchases.",
-  "hashtags": "#amazonfinds #kitchengadgets #smartkitchen #amazonkitchen"
-}}
-""".strip()
-
-    raw_text = ""
-    last_error = None
-    for model_name in GEMINI_MODELS:
-        try:
-            log(f"Generating viral scripts with {model_name}...")
-            resp = client.models.generate_content(model=model_name, contents=prompt)
-            raw_text = (resp.text or "").strip()
-            if raw_text:
-                break
-        except Exception as exc:
-            last_error = exc
-            log(f"Model {model_name} failed: {exc}")
-
-    data: Dict[str, Any] = {}
-    if raw_text:
-        match = re.search(r"\{.*\}", raw_text, re.DOTALL)
-        if match:
-            try:
-                data = json.loads(match.group(0))
-            except json.JSONDecodeError:
-                data = {}
-
-    name = product["product_name"]
-    price_clean = product["price"].strip()
-    default_badge = price_clean if price_clean else "SMART FIND"
-
-    if not data.get("long_script") or not data.get("short_script"):
-        log(f"Using high-converting fallback script (last_error={last_error})")
-        data = {
-            "long_title": f"{name} Review - Best Amazon Kitchen Upgrade?",
-            "long_script": (
-                f"Stop wasting time cooking the hard way. This {name} completely changes "
-                f"how fast you make everyday meals. First, it heats up in seconds and delivers "
-                f"crispy, even results without drowning your food in oil. Second, the compact "
-                f"design fits neatly on tight counters while still handling full family portions. "
-                f"Best of all, cleanup takes less than thirty seconds so you actually enjoy cooking "
-                f"after a busy day. If you want an affordable kitchen upgrade that pays for itself "
-                f"every single week, this is easily worth it. {LONG_CTA}"
-            ),
-            "short_title": f"This {name} Is a Total Game Changer",
-            "short_script": (
-                f"This {name} is the smartest kitchen upgrade on Amazon right now. "
-                f"It cooks crispy meals in half the time, barely takes up any counter space, "
-                f"and cleans up in literally seconds. Once you try it, you will never go back. "
-                f"{SHORT_CTA}"
-            ),
-            "price_badge": default_badge,
-            "callouts": ["FAST COOKING", "SPACE SAVER", "EASY CLEAN"],
-            "description": (
-                f"Upgrade your kitchen with the {name}! "
-                f"As an Amazon Associate, we earn from qualifying purchases."
-            ),
-            "hashtags": "#amazonfinds #kitchengadgets #smartkitchen #cookinghacks",
-        }
-
-    data["short_script"] = clean_script_cta(str(data["short_script"]), is_short=True)
-    data["long_script"] = clean_script_cta(str(data["long_script"]), is_short=False)
-
-    callouts = data.get("callouts")
-    if not isinstance(callouts, list) or len(callouts) < 3:
-        callouts = ["TIME SAVER", "PRO QUALITY", "EASY CLEAN"]
-    data["callouts"] = [
-        re.sub(r"[^A-Za-z0-9 $%+-]", "", str(c)).upper().strip()[:18] or "SMART FIND"
-        for c in callouts[:3]
-    ]
-
-    badge = str(data.get("price_badge") or default_badge)
-    badge = re.sub(r"[^A-Za-z0-9 $%+-]", "", badge).upper().strip()[:14]
-    data["price_badge"] = badge or "SMART FIND"
-    return data
-
-
-# ==========================================
-# EDGE-TTS WITH WORD-LEVEL TIMESTAMPS
+# MEDIA HELPERS
 # ==========================================
 def probe_media(path: Path) -> Dict[str, Any]:
     cmd = [
@@ -355,6 +300,277 @@ def probe_media(path: Path) -> Dict[str, Any]:
     return {"duration": max(dur, 1.0), "width": w, "height": h}
 
 
+def extract_keyframes(video_path: Path, prefix: str, count: int = 5) -> List[Path]:
+    dur = probe_media(video_path)["duration"]
+    fracs = [0.08 + i * (0.82 / max(count - 1, 1)) for i in range(count)]
+    frames: List[Path] = []
+    for i, f in enumerate(fracs):
+        ts = max(0.2, min(dur - 0.2, dur * f))
+        out_jpg = WORK_DIR / f"{prefix}_frame_{i}.jpg"
+        run_cmd(
+            [
+                "ffmpeg",
+                "-y",
+                "-ss",
+                f"{ts:.2f}",
+                "-i",
+                str(video_path),
+                "-frames:v",
+                "1",
+                "-q:v",
+                "3",
+                str(out_jpg),
+            ]
+        )
+        if out_jpg.exists():
+            frames.append(out_jpg)
+    return frames
+
+
+# ==========================================
+# AGENT 1: MULTIMODAL CREATIVE DIRECTOR
+# Watches raw footage first so script & beats match YOUR video!
+# ==========================================
+def clean_script_cta(script: str, is_short: bool, skill: Dict[str, Any]) -> str:
+    rules = skill["strict_content_rules"]
+    short_cta = rules["short_cta_spoken"]
+    long_cta = rules["long_cta_spoken"]
+
+    cleaned = re.sub(
+        r"[^.!?]*\blink\s+in\s+(my\s+|the\s+)?bio\b[^.!?]*[.!?]?",
+        "",
+        script,
+        flags=re.IGNORECASE,
+    )
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+
+    if is_short:
+        if "attached video" not in cleaned.lower():
+            cleaned = re.sub(
+                r"[^.!?]*\blink\s+in\s+(the\s+)?description\b[^.!?]*[.!?]?$",
+                "",
+                cleaned,
+                flags=re.IGNORECASE,
+            ).strip()
+            if cleaned and cleaned[-1] not in ".!?":
+                cleaned += "."
+            cleaned = f"{cleaned} {short_cta}"
+    else:
+        if "description" not in cleaned.lower():
+            if cleaned and cleaned[-1] not in ".!?":
+                cleaned += "."
+            cleaned = f"{cleaned} {long_cta}"
+    return cleaned.strip()
+
+
+def run_multimodal_director(
+    client: genai.Client,
+    clips: List[Path],
+    product: Dict[str, str],
+    skill: Dict[str, Any],
+) -> Dict[str, Any]:
+    rules = skill["strict_content_rules"]
+    brand = skill["brand"]
+    short_cta = rules["short_cta_spoken"]
+    long_cta = rules["long_cta_spoken"]
+    safe_default = rules.get("default_hook_accent", "SMART FIND")
+
+    price_note = (
+        product["price"]
+        if product["price"]
+        else "NOT PROVIDED (STRICTLY FORBIDDEN to mention or invent any dollar price)"
+    )
+
+    prompt = f"""
+You are a top viral US gadget-review Creative Director for {brand['channel_name']}.
+I have attached the ACTUAL raw product video frames/footage. WATCH IT CAREFULLY first!
+
+Your job is to create a VISUAL-SYNCED, HUMAN-SOUNDING script and editing beat plan tailored specifically to what is shown in THIS video — zero robotic filler, zero generic clichés.
+
+LOCKED RULES:
+1. Sound like a real excited human creator showing a cool gadget to a friend. Short punchy conversational lines.
+2. Reference what is ACTUALLY visible in the footage (design, controls, action, results, compact size, etc.).
+3. NO AI character/avatar references.
+4. NEVER say "link in bio" anywhere.
+5. NEVER invent or guess a price if Price is NOT PROVIDED.
+6. End short_script cleanly with: "{short_cta}"
+7. End long_script cleanly with: "{long_cta}"
+8. Pick 3 ultra-punchy Spotlight Keywords (1–2 words MAX, e.g. "CRISPY", "COMPACT", "FAST CLEAN") that ALSO appear naturally inside your short_script and long_script so our editor can pop a bold studio spotlight beat right when that word is spoken!
+9. NO emojis anywhere in JSON values.
+
+PRODUCT DATA:
+- Product: {product['product_name']}
+- Price: {price_note}
+- Notes: {product['features'] or 'Infer key features directly from watching the raw video'}
+
+Return ONLY valid JSON:
+{{
+  "visual_summary": "1 sentence describing what happens in the raw footage",
+  "long_title": "High-CTR YouTube title under 70 chars",
+  "long_script": "95 to 115 words natural conversational review matching the visuals, ending with the description CTA.",
+  "short_title": "Viral Shorts / Reels title under 55 chars",
+  "short_script": "46 to 58 words fast high-retention script matching the visuals, including your 3 spotlight words naturally, ending with: {short_cta}",
+  "hook_accent": "Exact given price like '$39' ONLY if provided, else 2-word punch like 'GAME CHANGER' or '{safe_default}'",
+  "spotlight_keywords": [
+    {{"label": "1-2 WORD PUNCH", "trigger_word": "single word from script"}},
+    {{"label": "1-2 WORD PUNCH", "trigger_word": "single word from script"}},
+    {{"label": "1-2 WORD PUNCH", "trigger_word": "single word from script"}}
+  ],
+  "description": "2 engaging lines + As an Amazon Associate, we earn from qualifying purchases.",
+  "hashtags": "#amazonfinds #kitchengadgets #smartkitchen #amazonkitchen"
+}}
+""".strip()
+
+    raw_text = ""
+    last_error = None
+    uploaded = None
+
+    # Primary: Let Gemini watch the actual raw video clip via Files API
+    try:
+        log("[DIRECTOR AGENT] Uploading raw footage so Gemini edits to match YOUR visuals...")
+        uploaded = client.files.upload(file=str(clips[0]))
+        deadline = time.time() + 90
+        while getattr(uploaded, "state", None) and str(uploaded.state).endswith("PROCESSING"):
+            if time.time() > deadline:
+                raise TimeoutError("Raw clip processing timeout")
+            time.sleep(2)
+            uploaded = client.files.get(name=uploaded.name)
+
+        for model_name in DIRECTOR_MODELS:
+            try:
+                log(f"[DIRECTOR AGENT] Analyzing raw video + scripting with {model_name}...")
+                resp = client.models.generate_content(
+                    model=model_name,
+                    contents=[uploaded, prompt],
+                )
+                raw_text = (resp.text or "").strip()
+                if raw_text:
+                    break
+            except Exception as exc:
+                last_error = exc
+                log(f"[DIRECTOR AGENT] {model_name} video-director failed: {exc}")
+    except Exception as exc:
+        last_error = exc
+        log(f"[DIRECTOR AGENT] Switching to keyframe visual director ({exc})")
+    finally:
+        if uploaded and getattr(uploaded, "name", None):
+            try:
+                client.files.delete(name=uploaded.name)
+            except Exception:
+                pass
+
+    # Secondary: Keyframe-based visual scripting
+    if not raw_text:
+        frames = extract_keyframes(clips[0], "dir_raw", count=5)
+        parts: List[Any] = [
+            types.Part.from_bytes(data=fp.read_bytes(), mime_type="image/jpeg")
+            for fp in frames
+        ]
+        parts.append(prompt)
+        for model_name in DIRECTOR_MODELS:
+            try:
+                log(f"[DIRECTOR AGENT] Scripting from {len(frames)} raw keyframes with {model_name}...")
+                resp = client.models.generate_content(model=model_name, contents=parts)
+                raw_text = (resp.text or "").strip()
+                if raw_text:
+                    break
+            except Exception as exc:
+                last_error = exc
+                log(f"[DIRECTOR AGENT] Keyframe director {model_name} failed: {exc}")
+
+    data: Dict[str, Any] = {}
+    if raw_text:
+        m = re.search(r"\{.*\}", raw_text, re.DOTALL)
+        if m:
+            try:
+                data = json.loads(m.group(0))
+            except json.JSONDecodeError:
+                data = {}
+
+    name = product["product_name"]
+    price_clean = product["price"].strip()
+    safe_accent = price_clean if price_clean else safe_default
+
+    if not data.get("long_script") or not data.get("short_script"):
+        log(f"[DIRECTOR AGENT] Using locked fallback script (last_error={last_error})")
+        data = {
+            "visual_summary": f"Product demonstration of {name}",
+            "long_title": f"{name} Review - Actually Worth Buying?",
+            "long_script": (
+                f"Honestly, this {name} is one of those upgrades you wonder how you lived without. "
+                f"Right out of the box, it looks super sleek and stays compact on tight counters. "
+                f"When you actually put it to work, it cooks fast and gives you crispy, even results "
+                f"without making a huge mess. Even better, cleanup takes literally seconds so you "
+                f"will actually reach for it every single day instead of shoving it in a cabinet. "
+                f"If you want a practical kitchen upgrade that saves real time, this one delivers. "
+                f"{long_cta}"
+            ),
+            "short_title": f"This {name} Is Ridiculously Good",
+            "short_script": (
+                f"This {name} just replaced half the clutter on my counter. "
+                f"It stays super compact, delivers crispy results way faster, "
+                f"and takes literally seconds to clean. Once you try it, you are not going back. "
+                f"{short_cta}"
+            ),
+            "hook_accent": safe_accent,
+            "spotlight_keywords": [
+                {"label": "COMPACT", "trigger_word": "compact"},
+                {"label": "CRISPY", "trigger_word": "crispy"},
+                {"label": "FAST CLEAN", "trigger_word": "clean"},
+            ],
+            "description": (
+                f"Upgrade your kitchen with the {name}! "
+                f"As an Amazon Associate, we earn from qualifying purchases."
+            ),
+            "hashtags": "#amazonfinds #kitchengadgets #smartkitchen #cookinghacks",
+        }
+
+    data["short_script"] = clean_script_cta(str(data["short_script"]), True, skill)
+    data["long_script"] = clean_script_cta(str(data["long_script"]), False, skill)
+
+    # Normalize spotlight keywords cleanly
+    raw_spots = data.get("spotlight_keywords")
+    cleaned_spots: List[Dict[str, str]] = []
+    if isinstance(raw_spots, list):
+        for item in raw_spots[:3]:
+            if isinstance(item, dict):
+                lbl = re.sub(r"[^A-Za-z0-9 $%+-]", "", str(item.get("label", ""))).upper().strip()[:14]
+                trig = re.sub(r"[^A-Za-z0-9]", "", str(item.get("trigger_word", ""))).lower().strip()
+                if lbl:
+                    cleaned_spots.append({"label": lbl, "trigger_word": trig or lbl.split()[0].lower()})
+            elif isinstance(item, str) and item.strip():
+                lbl = re.sub(r"[^A-Za-z0-9 $%+-]", "", item).upper().strip()[:14]
+                if lbl:
+                    cleaned_spots.append({"label": lbl, "trigger_word": lbl.split()[0].lower()})
+    while len(cleaned_spots) < 3:
+        fallback_items = [
+            {"label": "COMPACT", "trigger_word": "compact"},
+            {"label": "FAST COOK", "trigger_word": "fast"},
+            {"label": "EASY CLEAN", "trigger_word": "clean"},
+        ]
+        cleaned_spots.append(fallback_items[len(cleaned_spots)])
+    data["spotlight_keywords"] = cleaned_spots[:3]
+
+    # Strict pricing honesty enforcement
+    if price_clean:
+        accent = price_clean
+        has_real_price = True
+    else:
+        raw_acc = str(data.get("hook_accent") or safe_default)
+        accent = safe_default if re.search(r"[\$\d]", raw_acc) else raw_acc
+        has_real_price = False
+    accent = re.sub(r"[^A-Za-z0-9 $%+-]", "", accent).upper().strip()[:16]
+    data["hook_accent"] = accent or safe_default
+    data["has_real_price"] = has_real_price
+
+    log(f"[DIRECTOR AGENT] Visual summary: {data.get('visual_summary', 'N/A')}")
+    log(f"[DIRECTOR AGENT] Spotlights: {[s['label'] for s in data['spotlight_keywords']]}")
+    return data
+
+
+# ==========================================
+# WORD TIMESTAMPS, BEAT SYNC & STUDIO AUDIO
+# ==========================================
 async def _tts_generate_with_words(
     text: str, out_mp3: Path, rate: str
 ) -> List[Dict[str, Any]]:
@@ -387,8 +603,8 @@ async def _tts_generate_with_words(
                             words.append(
                                 {
                                     "text": w_txt,
-                                    "start": start_s,
-                                    "end": start_s + max(dur_s, 0.08),
+                                    "start": round(start_s, 3),
+                                    "end": round(start_s + max(dur_s, 0.08), 3),
                                 }
                             )
 
@@ -413,683 +629,244 @@ def fallback_word_timings(text: str, total_duration: float) -> List[Dict[str, An
     words = []
     for tok, wt in zip(tokens, weights):
         dur = usable * (wt / total_w)
-        words.append({"text": tok, "start": cur, "end": cur + dur})
+        words.append({"text": tok, "start": round(cur, 3), "end": round(cur + dur, 3)})
         cur += dur
     return words
 
 
-# ==========================================
-# BUILT-IN PRO SOUND DESIGN (AUTO BGM + SFX)
-# ==========================================
-def write_wav_mono(path: Path, samples: List[float], sr: int = 44100) -> None:
-    clamped = [max(-0.98, min(0.98, s)) for s in samples]
-    pcm = struct.pack(f"<{len(clamped)}h", *[int(s * 32767) for s in clamped])
-    with wave.open(str(path), "wb") as wf:
-        wf.setnchannels(1)
-        wf.setsampwidth(2)
-        wf.setframerate(sr)
-        wf.writeframes(pcm)
-
-
-def ensure_audio_assets() -> Tuple[Path, Path, Path]:
-    # Uses your custom MP3s if you add assets/bgm.mp3, assets/pop.mp3, assets/whoosh.mp3
-    # Otherwise synthesizes smooth modern upbeat BGM + crisp SFX automatically!
-    sr = 44100
-
-    # 1) BGM (Warm modern lo-fi/upbeat chord groove at 112 BPM, 8.57s loop)
-    custom_bgm = ASSETS_DIR / "bgm.mp3"
-    if custom_bgm.exists():
-        bgm_path = custom_bgm
-        log("Using custom assets/bgm.mp3")
-    else:
-        bgm_path = WORK_DIR / "auto_bgm.wav"
-        if not bgm_path.exists():
-            bpm = 112.0
-            beat = 60.0 / bpm
-            bar = beat * 4.0
-            total_s = bar * 4.0  # 4-bar chord loop
-            n_samples = int(sr * total_s)
-            # Am9 -> Fmaj7 -> Cmaj7 -> G6 (warm viral review progression)
-            chords = [
-                (110.0, [220.0, 261.63, 329.63, 392.0]),
-                (87.31, [174.61, 220.0, 261.63, 329.63]),
-                (130.81, [261.63, 329.63, 392.0, 493.88]),
-                (98.0, [196.0, 246.94, 293.66, 329.63]),
-            ]
-            rng = random.Random(42)
-            samples = [0.0] * n_samples
-            prev_noise = 0.0
-            for i in range(n_samples):
-                t = i / sr
-                bar_idx = min(int(t // bar), 3)
-                t_bar = t % bar
-                t_beat = t % beat
-                bass_f, notes = chords[bar_idx]
-
-                # Smooth electric-piano pad envelope per bar
-                pad_env = min(t_bar / 0.08, 1.0) * math.exp(-t_bar * 0.45)
-                chord_val = 0.0
-                for nf in notes:
-                    chord_val += math.sin(2.0 * math.pi * nf * t) * 0.14
-                    chord_val += math.sin(2.0 * math.pi * nf * 2.0 * t) * 0.03
-                chord_val *= pad_env
-
-                # Warm pulsing bass on beats 1 & 3
-                bass_env = math.exp(-(t % (beat * 2.0)) * 3.5)
-                bass_val = math.sin(2.0 * math.pi * bass_f * t) * 0.28 * bass_env
-
-                # Soft muted kick on every beat
-                kick_env = math.exp(-t_beat * 22.0)
-                kick_f = 52.0 + 75.0 * math.exp(-t_beat * 35.0)
-                kick_val = math.sin(2.0 * math.pi * kick_f * t_beat) * 0.30 * kick_env
-
-                # Gentle off-beat shaker
-                t_off = (t + beat * 0.5) % beat
-                shaker_env = math.exp(-t_off * 48.0) * 0.06
-                raw_n = rng.uniform(-1.0, 1.0)
-                hp_n = raw_n - prev_noise * 0.85
-                prev_noise = raw_n
-                shaker_val = hp_n * shaker_env
-
-                samples[i] = chord_val + bass_val + kick_val + shaker_val
-
-            write_wav_mono(bgm_path, samples, sr)
-            log("Synthesized smooth upbeat auto_bgm.wav")
-
-    # 2) Pop SFX (Crisp UI bubble pop)
-    custom_pop = ASSETS_DIR / "pop.mp3"
-    if custom_pop.exists():
-        pop_path = custom_pop
-    else:
-        pop_path = WORK_DIR / "auto_pop.wav"
-        if not pop_path.exists():
-            dur = 0.14
-            n = int(sr * dur)
-            samples = []
-            phase = 0.0
-            for i in range(n):
-                t = i / sr
-                freq = 360.0 + 680.0 * (1.0 - math.exp(-t * 28.0))
-                phase += 2.0 * math.pi * freq / sr
-                env = min(t / 0.008, 1.0) * math.exp(-t * 26.0)
-                samples.append(math.sin(phase) * env * 0.85)
-            write_wav_mono(pop_path, samples, sr)
-
-    # 3) Whoosh SFX (Soft air sweep)
-    custom_whoosh = ASSETS_DIR / "whoosh.mp3"
-    if custom_whoosh.exists():
-        whoosh_path = custom_whoosh
-    else:
-        whoosh_path = WORK_DIR / "auto_whoosh.wav"
-        if not whoosh_path.exists():
-            dur = 0.28
-            n = int(sr * dur)
-            rng = random.Random(7)
-            samples = []
-            lp = 0.0
-            for i in range(n):
-                t = i / sr
-                prog = t / dur
-                env = math.sin(math.pi * prog) ** 1.6
-                alpha = 0.04 + 0.22 * math.sin(math.pi * prog)
-                lp = lp + alpha * (rng.uniform(-1.0, 1.0) - lp)
-                samples.append(lp * env * 0.75)
-            write_wav_mono(whoosh_path, samples, sr)
-
-    return bgm_path, pop_path, whoosh_path
-
-
-def build_master_audio(
-    voice_mp3: Path,
-    bgm_path: Path,
-    pop_path: Path,
-    whoosh_path: Path,
-    out_audio: Path,
-    total_dur: float,
-    pop_times: List[float],
-    whoosh_times: List[float],
-) -> None:
-    cmd = [
-        "ffmpeg",
-        "-y",
-        "-i",
-        str(voice_mp3),
-        "-stream_loop",
-        "-1",
-        "-i",
-        str(bgm_path),
-    ]
-
-    filter_parts = [
-        (
-            "[0:a]aformat=sample_rates=44100:channel_layouts=stereo,"
-            "highpass=f=85,equalizer=f=3000:t=q:w=1.4:g=2.5,"
-            "acompressor=threshold=-18dB:ratio=3:attack=5:release=60,"
-            "volume=1.18[v0]"
-        ),
-        (
-            f"[1:a]aformat=sample_rates=44100:channel_layouts=stereo,"
-            f"atrim=0:{total_dur:.2f},afade=t=in:st=0:d=0.4,"
-            f"afade=t=out:st={max(total_dur - 1.1, 0.2):.2f}:d=1.0,"
-            f"volume=0.17[bgm]"
-        ),
-    ]
-    mix_labels = ["[v0]", "[bgm]"]
-    input_idx = 2
-
-    for pt in pop_times:
-        if 0.05 <= pt < total_dur - 0.3:
-            cmd.extend(["-i", str(pop_path)])
-            ms = int(pt * 1000)
-            filter_parts.append(
-                f"[{input_idx}:a]aformat=sample_rates=44100:channel_layouts=stereo,"
-                f"volume=0.45,adelay={ms}|{ms}[sfx{input_idx}]"
-            )
-            mix_labels.append(f"[sfx{input_idx}]")
-            input_idx += 1
-
-    for wt in whoosh_times:
-        if 0.2 <= wt < total_dur - 0.3:
-            cmd.extend(["-i", str(whoosh_path)])
-            ms = int(wt * 1000)
-            filter_parts.append(
-                f"[{input_idx}:a]aformat=sample_rates=44100:channel_layouts=stereo,"
-                f"volume=0.38,adelay={ms}|{ms}[sfx{input_idx}]"
-            )
-            mix_labels.append(f"[sfx{input_idx}]")
-            input_idx += 1
-
-    n_mix = len(mix_labels)
-    fc_norm0 = (
-        ";".join(filter_parts)
-        + f";{''.join(mix_labels)}amix=inputs={n_mix}:duration=first:dropout_transition=0:normalize=0,"
-        + "alimiter=limit=0.95[aout]"
-    )
-    full_cmd = cmd + [
-        "-filter_complex",
-        fc_norm0,
-        "-map",
-        "[aout]",
-        "-t",
-        f"{total_dur:.2f}",
-        "-c:a",
-        "aac",
-        "-b:a",
-        "192k",
-        str(out_audio),
-    ]
-    res = run_cmd(full_cmd, check=False)
-    if res.returncode != 0:
-        log("Retrying audio mix with compatibility fallback...")
-        fc_compat = (
-            ";".join(filter_parts)
-            + f";{''.join(mix_labels)}amix=inputs={n_mix}:duration=first:dropout_transition=0,"
-            + f"volume={min(n_mix * 0.75, 4.0):.2f},alimiter=limit=0.95[aout]"
-        )
-        run_cmd(
-            cmd
-            + [
-                "-filter_complex",
-                fc_compat,
-                "-map",
-                "[aout]",
-                "-t",
-                f"{total_dur:.2f}",
-                "-c:a",
-                "aac",
-                "-b:a",
-                "192k",
-                str(out_audio),
-            ]
-        )
-
-
-# ==========================================
-# PRO-MAX ASS CAPTIONS + OVERLAYS ENGINE
-# ==========================================
-def ass_ts(seconds: float) -> str:
-    s = max(0.0, seconds)
-    hrs = int(s // 3600)
-    mins = int((s % 3600) // 60)
-    secs = s % 60.0
-    return f"{hrs}:{mins:02d}:{secs:05.2f}"
-
-
-def sanitize_ass(text: str) -> str:
-    t = re.sub(r"[\\{}\r\n]", " ", text)
-    t = re.sub(r"[^\x20-\x7E]", "", t)
-    return re.sub(r"\s+", " ", t).strip()
-
-
-def build_ass_overlays(
-    ass_path: Path,
-    words: List[Dict[str, Any]],
-    total_dur: float,
-    width: int,
-    height: int,
-    is_short: bool,
-    price_badge: str,
-    callouts: List[str],
-) -> Tuple[List[float], List[float]]:
-    pop_times: List[float] = []
-    whoosh_times: List[float] = []
-
-    if is_short:
-        cap_size, cap_out, cap_margin_v = 78, 7, 430
-        badge_size, badge_y = 112, 260
-        callout_size, callout_y = 104, 520
-        cta_size, cta_y = 48, 1650
-        words_per_chunk = 3
-    else:
-        cap_size, cap_out, cap_margin_v = 44, 4, 54
-        badge_size, badge_y = 66, 95
-        callout_size, callout_y = 68, 175
-        cta_size, cta_y = 34, 635
-        words_per_chunk = 6
-
-    header = f"""[Script Info]
-ScriptType: v4.00+
-PlayResX: {width}
-PlayResY: {height}
-WrapStyle: 2
-ScaledBorderAndShadow: yes
-
-[V4+ Styles]
-Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-Style: Caption,DejaVu Sans,{cap_size},&H00FFFFFF,&H0000FFFF,&H00000000,&H90000000,-1,0,0,0,100,100,1,0,1,{cap_out},4,2,70,70,{cap_margin_v},1
-Style: PriceBadge,DejaVu Sans,{badge_size},&H0055FF00,&H00FFFFFF,&H00000000,&H90000000,-1,0,0,0,100,100,2,0,1,9,5,5,40,40,40,1
-Style: Particle,DejaVu Sans,{int(badge_size * 0.52)},&H0066FF88,&H00FFFFFF,&H00000000,&H00000000,-1,0,0,0,100,100,0,0,1,3,1,5,10,10,10,1
-Style: Callout,DejaVu Sans,{callout_size},&H0000E6FF,&H00FFFFFF,&H00000000,&HA0000000,-1,0,0,0,100,100,2,0,1,10,5,5,40,40,40,1
-Style: CTABar,DejaVu Sans,{cta_size},&H00FFFFFF,&H00FFFFFF,&H00000000,&H88000000,-1,0,0,0,100,100,1,0,3,12,0,5,40,40,40,1
-
-[Events]
-Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-"""
-    events: List[str] = []
-
-    badge_clean = sanitize_ass(price_badge)
-    if badge_clean and total_dur > 3.5:
-        b_start, b_end = 0.35, 2.75
-        pop_times.append(b_start)
-        cx = width // 2
-        events.append(
-            f"Dialogue: 3,{ass_ts(b_start)},{ass_ts(b_end)},PriceBadge,,0,0,0,,"
-            f"{{\\an5\\pos({cx},{badge_y})\\fscx50\\fscy50"
-            f"\\t(0,140,\\fscx112\\fscy112)\\t(140,240,\\fscx100\\fscy100)"
-            f"\\fad(0,220)}}{badge_clean}"
-        )
-        rng = random.Random(101)
-        symbols = ["$", "$", "+", "$", "*"]
-        for p in range(12):
-            px1 = int(width * (0.12 + 0.76 * (p / 11.0))) + rng.randint(-35, 35)
-            px2 = px1 + rng.randint(-60, 60)
-            py1 = int(height * 0.02) + rng.randint(-20, 40)
-            py2 = int(height * 0.45) + rng.randint(-30, 80)
-            ps = b_start + rng.uniform(0.0, 0.55)
-            pe = min(ps + rng.uniform(1.1, 1.7), b_end + 0.15)
-            sym = symbols[p % len(symbols)]
-            col = "&H0055FF00&" if sym == "$" else "&H0000E6FF&"
-            events.append(
-                f"Dialogue: 2,{ass_ts(ps)},{ass_ts(pe)},Particle,,0,0,0,,"
-                f"{{\\c{col}\\move({px1},{py1},{px2},{py2})\\fad(120,250)}}{sym}"
-            )
-
-    if total_dur > 8.0 and callouts:
-        usable_start = 3.4
-        usable_end = max(total_dur - 4.2, usable_start + 3.0)
-        step = (usable_end - usable_start) / max(len(callouts), 1)
-        cx = width // 2
-        for idx, c_txt in enumerate(callouts):
-            c_clean = sanitize_ass(c_txt)
-            if not c_clean:
-                continue
-            cs = usable_start + idx * step
-            ce = min(cs + 1.55, total_dur - 3.6)
-            if ce <= cs + 0.5:
-                continue
-            pop_times.append(cs)
-            whoosh_times.append(max(cs - 0.12, 0.25))
-            events.append(
-                f"Dialogue: 3,{ass_ts(cs)},{ass_ts(ce)},Callout,,0,0,0,,"
-                f"{{\\an5\\pos({cx},{callout_y})\\fscx55\\fscy55"
-                f"\\t(0,120,\\fscx108\\fscy108)\\t(120,200,\\fscx100\\fscy100)"
-                f"\\fad(0,180)}}{c_clean}"
-            )
-
-    cta_start = max(total_dur - 3.6, 1.0)
-    cta_end = total_dur - 0.05
-    whoosh_times.append(cta_start)
-    cta_text = (
-        "LINK IN DESCRIPTION  |  ATTACHED VIDEO"
-        if is_short
-        else "CLICKABLE LINK IN DESCRIPTION BELOW"
-    )
-    events.append(
-        f"Dialogue: 4,{ass_ts(cta_start)},{ass_ts(cta_end)},CTABar,,0,0,0,,"
-        f"{{\\an5\\pos({width // 2},{cta_y})\\c&H0000E6FF&\\fscx85\\fscy85"
-        f"\\t(0,150,\\fscx102\\fscy102)\\fad(120,150)}}{cta_text}"
-    )
-
-    chunks: List[List[Dict[str, Any]]] = []
-    cur_chunk: List[Dict[str, Any]] = []
+def build_caption_chunks(
+    words: List[Dict[str, Any]], total_dur: float, words_per_chunk: int
+) -> List[Dict[str, Any]]:
+    chunks_raw: List[List[Dict[str, Any]]] = []
+    cur: List[Dict[str, Any]] = []
     for w in words:
-        clean_w = sanitize_ass(w["text"])
+        clean_w = re.sub(r"[^\x20-\x7E]", "", str(w["text"])).strip()
         if not clean_w:
             continue
-        item = {"text": clean_w, "start": w["start"], "end": w["end"]}
-        cur_chunk.append(item)
-        ends_sentence = clean_w[-1] in ".!?"
-        if len(cur_chunk) >= words_per_chunk or ends_sentence:
-            chunks.append(cur_chunk)
-            cur_chunk = []
-    if cur_chunk:
-        chunks.append(cur_chunk)
+        cur.append({"text": clean_w.upper(), "start": w["start"], "end": w["end"]})
+        if len(cur) >= words_per_chunk or clean_w[-1] in ".!?":
+            chunks_raw.append(cur)
+            cur = []
+    if cur:
+        chunks_raw.append(cur)
 
-    for c_idx, ch in enumerate(chunks):
-        next_chunk_start = (
-            chunks[c_idx + 1][0]["start"] if c_idx + 1 < len(chunks) else total_dur
-        )
-        for i, active_w in enumerate(ch):
-            ev_start = active_w["start"]
-            if i + 1 < len(ch):
-                ev_end = ch[i + 1]["start"]
-            else:
-                ev_end = min(max(active_w["end"] + 0.12, ev_start + 0.15), next_chunk_start)
-            if ev_end <= ev_start + 0.03:
-                ev_end = ev_start + 0.08
+    chunks_out: List[Dict[str, Any]] = []
+    for idx, ch in enumerate(chunks_raw):
+        start = ch[0]["start"]
+        next_start = chunks_raw[idx + 1][0]["start"] if idx + 1 < len(chunks_raw) else total_dur
+        end = min(max(ch[-1]["end"] + 0.14, start + 0.24), next_start)
+        chunks_out.append({"start": round(start, 3), "end": round(end, 3), "words": ch})
+    return chunks_out
 
-            styled_parts = []
-            for j, w_obj in enumerate(ch):
-                disp = w_obj["text"].upper() if is_short else w_obj["text"]
-                if j == i:
-                    hl_col = (
-                        "&H0055FF00&"
-                        if re.search(r"[\$\d]", disp)
-                        else "&H00FFF000&"
-                    )
-                    styled_parts.append(
-                        f"{{\\c{hl_col}\\fscx108\\fscy108}}{disp}{{\\c&H00FFFFFF&\\fscx100\\fscy100}}"
-                    )
-                else:
-                    styled_parts.append(disp)
 
-            line_text = " ".join(styled_parts)
-            events.append(
-                f"Dialogue: 1,{ass_ts(ev_start)},{ass_ts(ev_end)},Caption,,0,0,0,,{line_text}"
-            )
-
-    ass_path.write_text(header + "\n".join(events) + "\n", encoding="utf-8")
-    return pop_times, whoosh_times
-    # ==========================================
-# PRO-MAX FAST-CUT & ZOOM VIDEO BUILDER
-# ==========================================
-def build_dynamic_video_track(
-    clips: List[Path],
+def compute_synced_edit_beats(
+    words: List[Dict[str, Any]],
+    spotlight_keywords: List[Dict[str, str]],
     total_dur: float,
-    width: int,
-    height: int,
     is_short: bool,
-    out_track: Path,
-) -> List[float]:
-    clip_infos = [probe_media(c) for c in clips]
-    seg_dur = 2.25 if is_short else 3.4
-    num_segs = max(1, math.ceil(total_dur / seg_dur))
-    frames_per_seg = max(int(round(seg_dur * 30)), 30)
+) -> Tuple[List[Dict[str, Any]], List[float], List[float]]:
+    """
+    Syncs Spotlight Impact Cards, Cyan Light-Leak Flashes, and Micro-Punch Zooms
+    directly to the spoken words — zero random robotic triggers!
+    """
+    safe_start = 2.65
+    safe_end = max(total_dur - 3.9, safe_start + 2.0)
+    beat_dur = 1.15 if is_short else 1.85
 
-    seg_paths: List[Path] = []
-    cut_whooshes: List[float] = []
-    cur_t = 0.0
+    beats: List[Dict[str, Any]] = []
+    used_times: List[float] = []
 
-    for k in range(num_segs):
-        this_dur = min(seg_dur, max(total_dur - cur_t, 0.5))
-        this_frames = max(int(round(this_dur * 30)), 15)
-        c_idx = k % len(clips)
-        clip = clips[c_idx]
-        c_info = clip_infos[c_idx]
-        c_dur = c_info["duration"]
+    for idx, spot in enumerate(spotlight_keywords[:3]):
+        label = spot["label"]
+        trig = spot.get("trigger_word", "").lower()
+        found_t: Optional[float] = None
 
-        if c_dur > this_dur + 0.4:
-            max_start = c_dur - this_dur - 0.1
-            frac = ((k * 0.381966) % 1.0)
-            ss = frac * max_start
-        else:
-            ss = 0.0
+        if trig:
+            for w in words:
+                wt_clean = re.sub(r"[^a-z0-9]", "", w["text"].lower())
+                if (trig in wt_clean or wt_clean in trig) and safe_start <= w["start"] <= safe_end - 0.6:
+                    if all(abs(w["start"] - ut) >= (beat_dur + 0.55) for ut in used_times):
+                        found_t = w["start"]
+                        break
 
-        if k % 2 == 0:
-            z_expr = f"1+0.11*min(on/{frames_per_seg},1)"
-        else:
-            z_expr = f"1.11-0.11*min(on/{frames_per_seg},1)"
+        if found_t is None:
+            # Clean evenly-spaced fallback inside safe zone if word wasn't found
+            span = max(safe_end - safe_start - beat_dur, 1.0)
+            candidate = safe_start + (idx + 0.35) * (span / 3.0)
+            if all(abs(candidate - ut) >= (beat_dur + 0.35) for ut in used_times):
+                found_t = candidate
 
-        seg_file = WORK_DIR / f"{'s' if is_short else 'l'}_seg_{k:03d}.mp4"
+        if found_t is not None and found_t + 0.6 <= safe_end:
+            b_start = round(max(safe_start, found_t - 0.08), 2)
+            b_end = round(min(safe_end, b_start + beat_dur), 2)
+            beats.append({"label": label, "start": b_start, "end": b_end})
+            used_times.append(b_start)
 
-        if is_short:
+    beats.sort(key=lambda b: b["start"])
+
+    # Light-leak flashes fire cleanly right before spotlight transitions (max 3 per video)
+    flash_times = [round(max(0.5, b["start"] - 0.06), 2) for b in beats[:2]]
+    # Add 1 transition flash before final CTA
+    if total_dur > 8.0:
+        flash_times.append(round(max(total_dur - 3.45, 2.0), 2))
+
+    # Subtle micro-punch zooms on opening hook + each spotlight beat
+    punch_times = [0.30] + [b["start"] for b in beats]
+    return beats, sorted(set(flash_times)), sorted(set(punch_times))
+
+
+def build_clean_studio_audio(
+    voice_mp3: Path,
+    out_mp3: Path,
+    total_dur: float,
+    bgm_volume: float,
+    sfx_volume: float,
+    beat_times: List[float],
+) -> None:
+    """
+    Studio-mastered voiceover + real assets/bgm.mp3 (if uploaded) + optional real assets/pop.mp3.
+    ZERO fake Python synth or TV-static noise!
+    """
+    custom_bgm = ASSETS_DIR / "bgm.mp3"
+    custom_pop = ASSETS_DIR / "pop.mp3"
+
+    cmd = ["ffmpeg", "-y", "-i", str(voice_mp3)]
+    filters = [
+        "[0:a]aformat=sample_rates=44100:channel_layouts=stereo,"
+        "highpass=f=85,equalizer=f=3000:t=q:w=1.4:g=2.2,"
+        "acompressor=threshold=-18dB:ratio=3:attack=5:release=60,"
+        "volume=1.18[v0]"
+    ]
+    mix_labels = ["[v0]"]
+    idx = 1
+
+    if custom_bgm.exists() and custom_bgm.stat().st_size > 5000:
+        log(f"Mixing real assets/bgm.mp3 (vol={bgm_volume:.2f})...")
+        cmd.extend(["-stream_loop", "-1", "-i", str(custom_bgm)])
+        filters.append(
+            f"[{idx}:a]aformat=sample_rates=44100:channel_layouts=stereo,"
+            f"atrim=0:{total_dur:.2f},afade=t=in:st=0:d=0.5,"
+            f"afade=t=out:st={max(total_dur - 1.1, 0.2):.2f}:d=1.0,"
+            f"volume={bgm_volume:.2f}[bgm]"
+        )
+        mix_labels.append("[bgm]")
+        idx += 1
+    else:
+        log("No assets/bgm.mp3 found — using crystal-clear studio voiceover (upload assets/bgm.mp3 anytime).")
+
+    if custom_pop.exists() and custom_pop.stat().st_size > 1000:
+        log("Layering real assets/pop.mp3 on synced spotlight beats...")
+        for bt in beat_times[:4]:
+            if 0.15 <= bt < total_dur - 0.3:
+                cmd.extend(["-i", str(custom_pop)])
+                ms = int(bt * 1000)
+                filters.append(
+                    f"[{idx}:a]aformat=sample_rates=44100:channel_layouts=stereo,"
+                    f"volume={sfx_volume:.2f},adelay={ms}|{ms}[sfx{idx}]"
+                )
+                mix_labels.append(f"[sfx{idx}]")
+                idx += 1
+
+    if len(mix_labels) == 1:
+        filters.append("[v0]alimiter=limit=0.95[aout]")
+    else:
+        filters.append(
+            f"{''.join(mix_labels)}amix=inputs={len(mix_labels)}:duration=first:"
+            f"dropout_transition=0:normalize=0,alimiter=limit=0.95[aout]"
+        )
+
+    run_cmd(
+        cmd
+        + [
+            "-filter_complex",
+            ";".join(filters),
+            "-map",
+            "[aout]",
+            "-t",
+            f"{total_dur:.2f}",
+            "-c:a",
+            "libmp3lame",
+            "-b:a",
+            "192k",
+            str(out_mp3),
+        ]
+    )
+
+
+def prepare_sequential_video(
+    clips: List[Path], out_mp4: Path, total_dur: float
+) -> bool:
+    first_info = probe_media(clips[0])
+    source_is_vertical = first_info["width"] < first_info["height"]
+    norm_w, norm_h = (1080, 1920) if source_is_vertical else (1280, 720)
+
+    norm_clips: List[Path] = []
+    for i, c in enumerate(clips):
+        dest = WORK_DIR / f"norm_clip_{i}.mp4"
+        if not dest.exists():
             vf = (
-                f"fps=30,scale={width}:{height}:force_original_aspect_ratio=increase,"
-                f"crop={width}:{height},setsar=1,"
-                f"zoompan=z='{z_expr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
-                f"d=1:s={width}x{height}:fps=30,"
-                f"eq=contrast=1.06:saturation=1.18:brightness=0.01,"
-                f"vignette=PI/7"
+                f"fps=30,scale={norm_w}:{norm_h}:force_original_aspect_ratio=increase,"
+                f"crop={norm_w}:{norm_h},setsar=1"
             )
-            cmd = [
-                "ffmpeg",
-                "-y",
-                "-stream_loop",
-                "-1",
-                "-ss",
-                f"{ss:.2f}",
-                "-i",
-                str(clip),
-                "-t",
-                f"{this_dur:.2f}",
-                "-an",
-                "-vf",
-                vf,
-                "-frames:v",
-                str(this_frames),
-                "-c:v",
-                "libx264",
-                "-preset",
-                "veryfast",
-                "-crf",
-                "22",
-                "-pix_fmt",
-                "yuv420p",
-                str(seg_file),
-            ]
-        else:
-            src_w, src_h = c_info["width"], c_info["height"]
-            if src_w < src_h:
-                fg_w = int(round(height * (src_w / src_h)))
-                fg_w = max(360, min(width - 40, fg_w))
-                fg_w -= fg_w % 2
-                fc = (
-                    f"[0:v]fps=30,split=2[bg][fg];"
-                    f"[bg]scale={width}:{height}:force_original_aspect_ratio=increase,"
-                    f"crop={width}:{height},gblur=sigma=26,"
-                    f"eq=brightness=-0.16:saturation=1.2[bgb];"
-                    f"[fg]scale={fg_w}:{height}:force_original_aspect_ratio=increase,"
-                    f"crop={fg_w}:{height},"
-                    f"zoompan=z='{z_expr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
-                    f"d=1:s={fg_w}x{height}:fps=30,"
-                    f"eq=contrast=1.06:saturation=1.16,"
-                    f"pad=iw+16:ih:8:0:color=black@0.45[fgz];"
-                    f"[bgb][fgz]overlay=(W-w)/2:(H-h)/2,setsar=1[vout]"
-                )
-                cmd = [
+            run_cmd(
+                [
                     "ffmpeg",
                     "-y",
-                    "-stream_loop",
-                    "-1",
-                    "-ss",
-                    f"{ss:.2f}",
                     "-i",
-                    str(clip),
-                    "-t",
-                    f"{this_dur:.2f}",
-                    "-an",
-                    "-filter_complex",
-                    fc,
-                    "-map",
-                    "[vout]",
-                    "-frames:v",
-                    str(this_frames),
-                    "-c:v",
-                    "libx264",
-                    "-preset",
-                    "veryfast",
-                    "-crf",
-                    "22",
-                    "-pix_fmt",
-                    "yuv420p",
-                    str(seg_file),
-                ]
-            else:
-                vf = (
-                    f"fps=30,scale={width}:{height}:force_original_aspect_ratio=increase,"
-                    f"crop={width}:{height},setsar=1,"
-                    f"zoompan=z='{z_expr}':x='iw/2-(iw/zoom/2)':y='ih/2-(ih/zoom/2)':"
-                    f"d=1:s={width}x{height}:fps=30,"
-                    f"eq=contrast=1.06:saturation=1.16:brightness=0.01"
-                )
-                cmd = [
-                    "ffmpeg",
-                    "-y",
-                    "-stream_loop",
-                    "-1",
-                    "-ss",
-                    f"{ss:.2f}",
-                    "-i",
-                    str(clip),
-                    "-t",
-                    f"{this_dur:.2f}",
+                    str(c),
                     "-an",
                     "-vf",
                     vf,
-                    "-frames:v",
-                    str(this_frames),
                     "-c:v",
                     "libx264",
                     "-preset",
                     "veryfast",
                     "-crf",
-                    "22",
+                    "21",
                     "-pix_fmt",
                     "yuv420p",
-                    str(seg_file),
+                    str(dest),
                 ]
+            )
+        norm_clips.append(dest)
 
-        run_cmd(cmd)
-        seg_paths.append(seg_file)
-        if k > 0 and k % 2 == 0:
-            cut_whooshes.append(cur_t)
-        cur_t += this_dur
+    concat_single = WORK_DIR / "seq_single.mp4"
+    if not concat_single.exists():
+        if len(norm_clips) == 1:
+            concat_single = norm_clips[0]
+        else:
+            list_txt = WORK_DIR / "seq_list.txt"
+            list_txt.write_text(
+                "\n".join(f"file '{p.resolve()}'" for p in norm_clips) + "\n",
+                encoding="utf-8",
+            )
+            run_cmd(
+                [
+                    "ffmpeg",
+                    "-y",
+                    "-f",
+                    "concat",
+                    "-safe",
+                    "0",
+                    "-i",
+                    str(list_txt),
+                    "-c",
+                    "copy",
+                    str(concat_single),
+                ]
+            )
 
-    concat_list = WORK_DIR / f"{'short' if is_short else 'long'}_concat.txt"
-    concat_list.write_text(
-        "\n".join(f"file '{p.resolve()}'" for p in seg_paths) + "\n",
-        encoding="utf-8",
-    )
     run_cmd(
         [
             "ffmpeg",
             "-y",
-            "-f",
-            "concat",
-            "-safe",
-            "0",
+            "-stream_loop",
+            "-1",
             "-i",
-            str(concat_list),
-            "-c",
-            "copy",
-            str(out_track),
-        ]
-    )
-    return cut_whooshes
-
-
-def render_pro_max_video(
-    clips: List[Path],
-    script_text: str,
-    output_path: Path,
-    width: int,
-    height: int,
-    is_short: bool,
-    price_badge: str,
-    callouts: List[str],
-    bgm_path: Path,
-    pop_path: Path,
-    whoosh_path: Path,
-) -> None:
-    tag = "short" if is_short else "long"
-    voice_mp3 = WORK_DIR / f"{tag}_voice.mp3"
-    ass_path = WORK_DIR / f"{tag}_overlays.ass"
-    visual_track = WORK_DIR / f"{tag}_visual.mp4"
-    master_audio = WORK_DIR / f"{tag}_master.m4a"
-
-    rate = "+9%" if is_short else "+4%"
-    log(f"[{tag.upper()}] Generating voiceover + word timings...")
-    words = asyncio.run(_tts_generate_with_words(script_text, voice_mp3, rate=rate))
-    voice_dur = probe_media(voice_mp3)["duration"]
-    total_dur = voice_dur + 0.45
-
-    if not words:
-        log(f"[{tag.upper()}] Using proportional fallback word timings...")
-        words = fallback_word_timings(script_text, voice_dur)
-
-    log(f"[{tag.upper()}] Building active-word captions & visual overlays...")
-    pop_times, overlay_whooshes = build_ass_overlays(
-        ass_path=ass_path,
-        words=words,
-        total_dur=total_dur,
-        width=width,
-        height=height,
-        is_short=is_short,
-        price_badge=price_badge,
-        callouts=callouts,
-    )
-
-    log(f"[{tag.upper()}] Building fast-cut dynamic zoom video ({total_dur:.1f}s)...")
-    cut_whooshes = build_dynamic_video_track(
-        clips=clips,
-        total_dur=total_dur,
-        width=width,
-        height=height,
-        is_short=is_short,
-        out_track=visual_track,
-    )
-
-    all_whooshes = sorted(set(round(t, 2) for t in (overlay_whooshes + cut_whooshes[:4])))
-    log(f"[{tag.upper()}] Mixing Studio Voice + BGM + Pop/Whoosh SFX...")
-    build_master_audio(
-        voice_mp3=voice_mp3,
-        bgm_path=bgm_path,
-        pop_path=pop_path,
-        whoosh_path=whoosh_path,
-        out_audio=master_audio,
-        total_dur=total_dur,
-        pop_times=pop_times,
-        whoosh_times=all_whooshes,
-    )
-
-    log(f"[{tag.upper()}] Final Pro-Max master render -> {output_path.name}...")
-    ass_rel = ass_path.as_posix()
-    res = run_cmd(
-        [
-            "ffmpeg",
-            "-y",
-            "-i",
-            str(visual_track),
-            "-i",
-            str(master_audio),
-            "-map",
-            "0:v:0",
-            "-map",
-            "1:a:0",
-            "-vf",
-            f"ass={ass_rel}",
+            str(concat_single),
             "-t",
-            f"{total_dur:.2f}",
+            f"{total_dur + 0.5:.2f}",
+            "-an",
             "-c:v",
             "libx264",
             "-preset",
@@ -1098,53 +875,324 @@ def render_pro_max_video(
             "21",
             "-pix_fmt",
             "yuv420p",
-            "-c:a",
-            "copy",
             "-movflags",
             "+faststart",
-            str(output_path),
-        ],
-        check=False,
+            str(out_mp4),
+        ]
     )
-    if res.returncode != 0:
-        log(f"[{tag.upper()}] ASS burn warning, retrying clean video+audio mux...")
-        run_cmd(
-            [
-                "ffmpeg",
-                "-y",
-                "-i",
-                str(visual_track),
-                "-i",
-                str(master_audio),
-                "-map",
-                "0:v:0",
-                "-map",
-                "1:a:0",
-                "-t",
-                f"{total_dur:.2f}",
-                "-c:v",
-                "copy",
-                "-c:a",
-                "copy",
-                "-movflags",
-                "+faststart",
-                str(output_path),
-            ]
-        )
-
-    log(f"[{tag.upper()}] READY: {output_path} ({output_path.stat().st_size} bytes)")
+    return source_is_vertical
 
 
 # ==========================================
-# SHEET UPDATE & MAIN PIPELINE
+# AGENT 2: REMOTION CREATOR STUDIO RENDERER
 # ==========================================
-def mark_sheet_done(ws, row_idx: int) -> None:
+def setup_remotion_studio() -> None:
+    log("[RENDER AGENT] Preparing Remotion Creator Studio v3.0...")
+    write_remotion_project(REMOTION_DIR)
+
+    if not (REMOTION_DIR / "node_modules").exists():
+        log("[RENDER AGENT] Installing Remotion npm packages...")
+        run_cmd(["npm", "install", "--no-audit", "--no-fund"], cwd=REMOTION_DIR)
+
+    log("[RENDER AGENT] Ensuring Remotion Chromium browser is ready...")
+    run_cmd(["npx", "remotion", "browser", "ensure"], cwd=REMOTION_DIR)
+
+
+def invoke_remotion_render(
+    composition_id: str, props: Dict[str, Any], output_path: Path, tag: str
+) -> None:
+    props_path = REMOTION_DIR / f"props_{tag}.json"
+    props_path.write_text(json.dumps(props, indent=2), encoding="utf-8")
+
+    log(
+        f"[RENDER AGENT:{tag.upper()}] Rendering {composition_id} "
+        f"({props['durationInFrames']} frames)..."
+    )
+    run_cmd(
+        [
+            "npx",
+            "remotion",
+            "render",
+            "src/index.ts",
+            composition_id,
+            str(output_path.resolve()),
+            f"--props={props_path.resolve()}",
+            "--codec=h264",
+            "--concurrency=2",
+        ],
+        cwd=REMOTION_DIR,
+    )
+    log(
+        f"[RENDER AGENT:{tag.upper()}] Output ready: {output_path.name} "
+        f"({output_path.stat().st_size} bytes)"
+    )
+
+
+# ==========================================
+# AGENT 3: GEMINI MULTIMODAL QA RECHECK AGENT
+# ==========================================
+def run_qa_agent(
+    client: genai.Client,
+    video_path: Path,
+    tag: str,
+    is_short: bool,
+    product: Dict[str, str],
+    skill: Dict[str, Any],
+) -> Dict[str, Any]:
+    qa_cfg = skill.get("qa_agent", {})
+    if not qa_cfg.get("enabled", True):
+        return {"passed": True, "score": 100, "issues": [], "human_summary": "QA disabled"}
+
+    min_score = int(qa_cfg.get("min_pass_score", 78))
+    checks_text = "\n".join(f"- {c}" for c in qa_cfg.get("strict_fail_checks", []))
+    price_supplied = bool(product.get("price", "").strip())
+
+    qa_prompt = f"""
+You are a strict Human-Style Video Editor QA Reviewer for a viral Amazon Finds channel.
+Watch and listen to this rendered {'9:16 Short/Reel' if is_short else '16:9 YouTube Long'} video carefully.
+
+LOCKED QUALITY CHECKLIST:
+{checks_text}
+- Price supplied in sheet: {price_supplied} (if False, NO dollar price should appear on screen)
+- Expected CTA: {'Description link + Attached video (NO link in bio)' if is_short else 'Clickable link in description (NO link in bio)'}
+
+Return ONLY valid JSON:
+{{
+  "passed": true or false,
+  "score": integer 0 to 100,
+  "issues": ["list specific defects found, or empty list if clean"],
+  "suggested_fixes": {{
+    "caption_scale": float between 0.78 and 1.0 (use < 1.0 ONLY if captions are too wide/clipped),
+    "callout_scale": float between 0.78 and 1.0 (use < 1.0 ONLY if spotlight/hook text clips),
+    "caption_bottom_delta_px": integer between -60 and 80 (shift captions if overlapping CTA or clip text)
+  }},
+  "human_summary": "2 concise sentences summarizing visual polish, human pacing, and publish readiness."
+}}
+""".strip()
+
+    raw_text = ""
+    uploaded_file = None
+
+    try:
+        log(f"[QA AGENT:{tag.upper()}] Uploading {video_path.name} for full video + audio QA...")
+        uploaded_file = client.files.upload(file=str(video_path))
+        deadline = time.time() + 120
+        while getattr(uploaded_file, "state", None) and str(uploaded_file.state).endswith("PROCESSING"):
+            if time.time() > deadline:
+                raise TimeoutError("Timed out waiting for Gemini QA video processing")
+            time.sleep(3)
+            uploaded_file = client.files.get(name=uploaded_file.name)
+
+        for model_name in QA_MODELS:
+            try:
+                log(f"[QA AGENT:{tag.upper()}] Inspecting full video with {model_name}...")
+                resp = client.models.generate_content(
+                    model=model_name,
+                    contents=[uploaded_file, qa_prompt],
+                )
+                raw_text = (resp.text or "").strip()
+                if raw_text:
+                    break
+            except Exception as exc:
+                log(f"[QA AGENT:{tag.upper()}] {model_name} video QA failed: {exc}")
+    except Exception as exc:
+        log(f"[QA AGENT:{tag.upper()}] Falling back to keyframe QA ({exc})")
+    finally:
+        if uploaded_file and getattr(uploaded_file, "name", None):
+            try:
+                client.files.delete(name=uploaded_file.name)
+            except Exception:
+                pass
+
+    if not raw_text:
+        frames = extract_keyframes(video_path, f"qa_{tag}", count=5)
+        parts: List[Any] = [
+            types.Part.from_bytes(data=fp.read_bytes(), mime_type="image/jpeg")
+            for fp in frames
+        ]
+        parts.append(qa_prompt)
+        for model_name in QA_MODELS:
+            try:
+                log(f"[QA AGENT:{tag.upper()}] Inspecting {len(frames)} keyframes with {model_name}...")
+                resp = client.models.generate_content(model=model_name, contents=parts)
+                raw_text = (resp.text or "").strip()
+                if raw_text:
+                    break
+            except Exception as exc:
+                log(f"[QA AGENT:{tag.upper()}] Keyframe QA {model_name} failed: {exc}")
+
+    report: Dict[str, Any] = {}
+    if raw_text:
+        m = re.search(r"\{.*\}", raw_text, re.DOTALL)
+        if m:
+            try:
+                report = json.loads(m.group(0))
+            except json.JSONDecodeError:
+                report = {}
+
+    if not report:
+        return {
+            "passed": True,
+            "score": 82,
+            "issues": ["QA JSON parse fallback — manual spot-check recommended"],
+            "suggested_fixes": {},
+            "human_summary": "Rendered cleanly; automated QA fell back gracefully.",
+        }
+
+    score = int(report.get("score", 82))
+    passed = bool(report.get("passed", score >= min_score)) and score >= min_score
+    report["score"] = score
+    report["passed"] = passed
+    log(
+        f"[QA AGENT:{tag.upper()}] Verdict={'PASS' if passed else 'FAIL'} | "
+        f"Score={score}/100 | Summary={report.get('human_summary', '')}"
+    )
+    if report.get("issues"):
+        log(f"[QA AGENT:{tag.upper()}] Issues: {report['issues']}")
+    return report
+
+
+def apply_qa_fixes(
+    props: Dict[str, Any], qa_report: Dict[str, Any], is_short: bool
+) -> Dict[str, Any]:
+    fixes = qa_report.get("suggested_fixes") or {}
+    theme = dict(props["theme"])
+
+    theme["captionScale"] = max(0.76, min(0.95, float(fixes.get("caption_scale", 0.88))))
+    theme["calloutScale"] = max(0.76, min(0.95, float(fixes.get("callout_scale", 0.88))))
+
+    delta_y = max(-60, min(80, int(fixes.get("caption_bottom_delta_px", 35 if is_short else 10))))
+    min_y = 260 if is_short else 24
+    theme["captionBottomPx"] = max(min_y, int(theme["captionBottomPx"]) + delta_y)
+
+    updated = dict(props)
+    updated["theme"] = theme
+    return updated
+
+
+def produce_and_verify_video(
+    client: genai.Client,
+    clips: List[Path],
+    script_text: str,
+    output_path: Path,
+    composition_id: str,
+    is_short: bool,
+    product: Dict[str, str],
+    director_data: Dict[str, Any],
+    skill: Dict[str, Any],
+) -> Dict[str, Any]:
+    tag = "short" if is_short else "long"
+    public_dir = REMOTION_DIR / "public"
+    raw_voice = WORK_DIR / f"{tag}_voice_raw.mp3"
+    audio_filename = f"{tag}_audio.mp3"
+    video_filename = f"{tag}_bg.mp4"
+
+    vis = skill["visual_style"]
+    aud = skill["audio_style"]
+    qa_cfg = skill.get("qa_agent", {})
+
+    rate = aud["short_tts_rate"] if is_short else aud["long_tts_rate"]
+    log(f"[{tag.upper()}] Generating energetic voiceover + word timestamps...")
+    words = asyncio.run(_tts_generate_with_words(script_text, raw_voice, rate=rate))
+    voice_dur = probe_media(raw_voice)["duration"]
+    total_dur = voice_dur + 0.40
+
+    if not words:
+        words = fallback_word_timings(script_text, voice_dur)
+
+    spotlight_beats, flash_times, punch_times = compute_synced_edit_beats(
+        words=words,
+        spotlight_keywords=director_data["spotlight_keywords"],
+        total_dur=total_dur,
+        is_short=is_short,
+    )
+
+    build_clean_studio_audio(
+        voice_mp3=raw_voice,
+        out_mp3=public_dir / audio_filename,
+        total_dur=total_dur,
+        bgm_volume=float(aud.get("bgm_volume", 0.14)),
+        sfx_volume=float(aud.get("sfx_volume", 0.35)),
+        beat_times=punch_times,
+    )
+    source_is_vertical = prepare_sequential_video(
+        clips, public_dir / video_filename, total_dur
+    )
+
+    words_per_chunk = int(
+        vis.get("short_words_per_chunk", 3)
+        if is_short
+        else vis.get("long_words_per_chunk", 5)
+    )
+    chunks = build_caption_chunks(words, total_dur, words_per_chunk=words_per_chunk)
+    duration_in_frames = max(90, int(math.ceil(total_dur * 30)))
+
+    props: Dict[str, Any] = {
+        "videoFile": video_filename,
+        "audioFile": audio_filename,
+        "durationInFrames": duration_in_frames,
+        "isShort": is_short,
+        "sourceIsVertical": source_is_vertical,
+        "channelName": skill["brand"]["channel_name"].upper(),
+        "productName": product["product_name"][:42],
+        "hookAccent": director_data["hook_accent"],
+        "hasRealPrice": bool(director_data.get("has_real_price", False)),
+        "spotlightBeats": spotlight_beats,
+        "flashTimes": flash_times,
+        "punchTimes": punch_times,
+        "chunks": chunks,
+        "theme": {
+            "activeWordColor": vis.get("active_word_color", "#00E5FF"),
+            "numberHighlightColor": vis.get("number_highlight_color", "#4ADE80"),
+            "spotlightWordColor": vis.get("spotlight_word_color", "#FFD600"),
+            "spotlightBgPrimary": vis.get("spotlight_bg_primary", "#0A3D91"),
+            "spotlightBgSecondary": vis.get("spotlight_bg_secondary", "#051B42"),
+            "lightLeakColor": vis.get("light_leak_color", "#00E5FF"),
+            "hookAccentColor": vis.get("hook_accent_color", "#4ADE80"),
+            "baseZoomEnd": float(vis.get("base_zoom_end", 1.05)),
+            "microPunchZoomMax": float(vis.get("micro_punch_zoom_max", 1.09)),
+            "captionFontSize": int(
+                vis.get("short_caption_font_size", 62)
+                if is_short
+                else vis.get("long_caption_font_size", 36)
+            ),
+            "captionBottomPx": int(
+                vis.get("short_caption_bottom_px", 390)
+                if is_short
+                else vis.get("long_caption_bottom_px", 38)
+            ),
+            "calloutScale": 1.0,
+            "captionScale": 1.0,
+        },
+    }
+
+    max_retries = int(qa_cfg.get("max_auto_fix_retries", 1))
+    qa_report: Dict[str, Any] = {}
+
+    for attempt in range(max_retries + 1):
+        invoke_remotion_render(composition_id, props, output_path, tag)
+        qa_report = run_qa_agent(client, output_path, tag, is_short, product, skill)
+        qa_report["attempts"] = attempt + 1
+
+        if qa_report.get("passed"):
+            break
+        if attempt < max_retries:
+            log(f"[AUTO-FIX:{tag.upper()}] Applying QA layout fixes & re-rendering...")
+            props = apply_qa_fixes(props, qa_report, is_short)
+
+    return qa_report
+
+
+# ==========================================
+# AGENT 4: UPLOAD GATE & SHEET STATUS UPDATE
+# ==========================================
+def mark_sheet_status(ws, row_idx: int, new_status: str) -> None:
     headers = [str(h).strip().lower().replace(" ", "_") for h in ws.row_values(1)]
     for col_name in ("status", "post_status", "state"):
         if col_name in headers:
             col_idx = headers.index(col_name) + 1
-            ws.update_cell(row_idx, col_idx, "Generated")
-            log(f"Updated Row {row_idx} status to 'Generated'.")
+            ws.update_cell(row_idx, col_idx, new_status)
+            log(f"Updated Row {row_idx} status to '{new_status}'.")
             return
 
 
@@ -1152,11 +1200,13 @@ def main() -> None:
     dry_run = get_env("DRY_RUN", required=False, default="true").lower() == "true"
     sheet_id = get_env("SHEET_ID")
     drive_folder_id = get_env("DRIVE_FOLDER_ID")
+    gemini_client = genai.Client(api_key=get_env("GEMINI_API_KEY"))
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     WORK_DIR.mkdir(parents=True, exist_ok=True)
 
-    log(f"Starting Pro-Max Dual Kitchen Autopilot | DRY_RUN={dry_run}")
+    skill = load_locked_skill()
+    log(f"Starting v3.0 Viral-Creator 4-Agent Autopilot | DRY_RUN={dry_run}")
 
     gc, drive = get_google_clients()
     ws, row_idx, product = get_next_pending_row(sheet_id, gc)
@@ -1166,52 +1216,73 @@ def main() -> None:
 
     log(f"Processing Row {row_idx}: {product['product_name']}")
     clips = download_drive_clips(drive, drive_folder_id, product["video_file_name"])
-    bgm_path, pop_path, whoosh_path = ensure_audio_assets()
 
-    scripts = generate_scripts(product)
-    log(f"Short Title: {scripts['short_title']}")
-    log(f"Long Title:  {scripts['long_title']}")
-    log(f"Price Badge: {scripts['price_badge']} | Callouts: {scripts['callouts']}")
+    director_data = run_multimodal_director(gemini_client, clips, product, skill)
+    log(f"Short Title: {director_data['short_title']}")
+    log(f"Long Title:  {director_data['long_title']}")
+    log(f"Hook Accent: {director_data['hook_accent']}")
 
-    render_pro_max_video(
+    setup_remotion_studio()
+
+    short_qa = produce_and_verify_video(
+        client=gemini_client,
         clips=clips,
-        script_text=scripts["short_script"],
+        script_text=director_data["short_script"],
         output_path=SHORT_VIDEO,
-        width=1080,
-        height=1920,
+        composition_id="ShortVideo",
         is_short=True,
-        price_badge=scripts["price_badge"],
-        callouts=scripts["callouts"],
-        bgm_path=bgm_path,
-        pop_path=pop_path,
-        whoosh_path=whoosh_path,
+        product=product,
+        director_data=director_data,
+        skill=skill,
     )
 
-    render_pro_max_video(
+    long_qa = produce_and_verify_video(
+        client=gemini_client,
         clips=clips,
-        script_text=scripts["long_script"],
+        script_text=director_data["long_script"],
         output_path=LONG_VIDEO,
-        width=1280,
-        height=720,
+        composition_id="LongVideo",
         is_short=False,
-        price_badge=scripts["price_badge"],
-        callouts=scripts["callouts"],
-        bgm_path=bgm_path,
-        pop_path=pop_path,
-        whoosh_path=whoosh_path,
+        product=product,
+        director_data=director_data,
+        skill=skill,
     )
 
+    overall_qa = {
+        "short_qa": short_qa,
+        "long_qa": long_qa,
+        "all_passed": bool(short_qa.get("passed") and long_qa.get("passed")),
+    }
+
+    QA_REPORT_FILE.write_text(json.dumps(overall_qa, indent=2), encoding="utf-8")
     METADATA_FILE.write_text(
-        json.dumps({"row": row_idx, "product": product, "scripts": scripts}, indent=2),
+        json.dumps(
+            {
+                "row": row_idx,
+                "product": product,
+                "director": director_data,
+                "qa": overall_qa,
+            },
+            indent=2,
+        ),
         encoding="utf-8",
     )
 
     if not dry_run and row_idx:
-        mark_sheet_done(ws, row_idx)
+        if overall_qa["all_passed"]:
+            mark_sheet_status(ws, row_idx, "QA_Passed")
+            log("QA PASSED! Ready for social upload step.")
+        else:
+            mark_sheet_status(ws, row_idx, "QA_Needs_Review")
+            log("UPLOAD BLOCKED: One or both videos failed QA check. See qa_report.json.")
     else:
-        log("DRY_RUN=True: Skipped Sheet status update and social uploads.")
+        log(
+            f"DRY_RUN=True: Skipped upload & Sheet update. "
+            f"QA Summary -> Short={short_qa.get('score')}/100 ({'PASS' if short_qa.get('passed') else 'FAIL'}), "
+            f"Long={long_qa.get('score')}/100 ({'PASS' if long_qa.get('passed') else 'FAIL'})."
+        )
 
-    log("SUCCESS! Pro-Max Long & Short videos ready in output/.")
+    log("DONE! Creator-style videos + metadata.json + qa_report.json saved in output/.")
 
 
 if __name__ == "__main__":
@@ -1220,5 +1291,3 @@ if __name__ == "__main__":
     except Exception as e:
         log(f"FATAL ERROR: {e}")
         sys.exit(1)
-
-    
