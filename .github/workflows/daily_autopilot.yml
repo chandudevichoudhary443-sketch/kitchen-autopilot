@@ -26,11 +26,22 @@ jobs:
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
+          cache: 'pip'
 
       - name: Set up Node.js for Remotion
         uses: actions/setup-node@v4
         with:
           node-version: '20'
+
+      - name: Cache Remotion node_modules & Chromium (Saves GitHub Minutes!)
+        uses: actions/cache@v4
+        with:
+          path: |
+            remotion_app/node_modules
+            ~/.cache/remotion
+          key: ${{ runner.os }}-remotion-v41-${{ hashFiles('remotion_builder.py') }}
+          restore-keys: |
+            ${{ runner.os }}-remotion-v41-
 
       - name: Install FFmpeg, fonts, and Chromium deps
         run: |
@@ -43,7 +54,7 @@ jobs:
           python -m pip install --upgrade pip
           pip install google-genai edge-tts gspread google-auth google-api-python-client requests
 
-      - name: Run v3.0 Viral-Creator 4-Agent Autopilot
+      - name: Run v4.1 Full-Video + BGM + Dual-Affiliate Autopilot
         env:
           DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -71,4 +82,3 @@ jobs:
             output/qa_report.json
           if-no-files-found: ignore
           retention-days: 7
-          
