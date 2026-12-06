@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       dry_run:
-        description: 'Dry run (generate Long + Short videos without uploading)'
+        description: 'Dry run (generate + Gemini QA check without uploading)'
         required: true
         default: 'true'
         type: choice
@@ -27,17 +27,23 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install FFmpeg and fonts
+      - name: Set up Node.js for Remotion
+        uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+
+      - name: Install FFmpeg, fonts, and Chromium deps
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg fonts-dejavu-core
+          sudo apt-get install -y ffmpeg fonts-dejavu-core fonts-liberation libnss3 libgbm1
+          sudo apt-get install -y libasound2t64 || sudo apt-get install -y libasound2 || true
 
       - name: Install Python dependencies
         run: |
           python -m pip install --upgrade pip
           pip install google-genai edge-tts gspread google-auth google-api-python-client requests
 
-      - name: Run Dual Video Autopilot
+      - name: Run v3.0 Viral-Creator 4-Agent Autopilot
         env:
           DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
@@ -53,7 +59,7 @@ jobs:
           META_PAGE_ACCESS_TOKEN: ${{ secrets.META_PAGE_ACCESS_TOKEN }}
         run: python main.py
 
-      - name: Upload preview videos (Long + Short)
+      - name: Upload preview videos & Gemini QA report
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -62,6 +68,7 @@ jobs:
             output/long_video.mp4
             output/short_video.mp4
             output/metadata.json
+            output/qa_report.json
           if-no-files-found: ignore
           retention-days: 7
           
