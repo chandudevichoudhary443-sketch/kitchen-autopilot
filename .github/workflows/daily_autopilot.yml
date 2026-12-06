@@ -21,15 +21,15 @@ jobs:
       - name: Recheck Agent 1 - Secrets Validation
         env:
           DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
-          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY || secrets.GOOGLE_CREDENTIALS || secrets.GOOGLE_SA_KEY || secrets.GOOGLE_SERVICE_ACCOUNT || secrets.GOOGLE_SERVICE_ACCOUNT_KEY || secrets.GOOGLE_JSON }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY || secrets.GEMINI_KEY }}
           SHEET_ID: ${{ secrets.SHEET_ID }}
-          DRIVE_FOLDER_ID: ${{ secrets.DRIVE_FOLDER_ID }}
+          DRIVE_FOLDER_ID: ${{ secrets.DRIVE_FOLDER_ID || secrets.DRIVE_FOLDER }}
           YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
           META_PAGE_ACCESS_TOKEN: ${{ secrets.META_PAGE_ACCESS_TOKEN }}
         run: |
           echo "=== RECHECK AGENT 1: PRE-FLIGHT ==="
-          [ -n "$GCP_SA_KEY" ] || { echo "FAIL: GCP_SA_KEY missing"; exit 1; }
+          [ -n "$GCP_SA_KEY" ] || { echo "FAIL: Google Service Account JSON secret missing (check exact GOOGLE_... secret name)"; exit 1; }
           [ -n "$GEMINI_API_KEY" ] || { echo "FAIL: GEMINI_API_KEY missing"; exit 1; }
           [ -n "$SHEET_ID" ] || { echo "FAIL: SHEET_ID missing"; exit 1; }
           [ -n "$DRIVE_FOLDER_ID" ] || { echo "FAIL: DRIVE_FOLDER_ID missing"; exit 1; }
@@ -62,10 +62,10 @@ jobs:
       - name: Run Autopilot + Recheck Agent 2
         env:
           DRY_RUN: ${{ github.event.inputs.dry_run || 'false' }}
-          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY }}
-          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+          GCP_SA_KEY: ${{ secrets.GCP_SA_KEY || secrets.GOOGLE_CREDENTIALS || secrets.GOOGLE_SA_KEY || secrets.GOOGLE_SERVICE_ACCOUNT || secrets.GOOGLE_SERVICE_ACCOUNT_KEY || secrets.GOOGLE_JSON }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY || secrets.GEMINI_KEY }}
           SHEET_ID: ${{ secrets.SHEET_ID }}
-          DRIVE_FOLDER_ID: ${{ secrets.DRIVE_FOLDER_ID }}
+          DRIVE_FOLDER_ID: ${{ secrets.DRIVE_FOLDER_ID || secrets.DRIVE_FOLDER }}
           YT_CLIENT_ID: ${{ secrets.YT_CLIENT_ID }}
           YT_CLIENT_SECRET: ${{ secrets.YT_CLIENT_SECRET }}
           YT_REFRESH_TOKEN: ${{ secrets.YT_REFRESH_TOKEN }}
